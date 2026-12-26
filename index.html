@@ -140,9 +140,9 @@ async function fetchSpots(pts, cum, parts, say) {
     let ok = false;
     for (let n = 0; n < 4 && !ok; n++) {
       say(`Parkplätze werden geladen … ${i + 1} von ${parts.length}` + (n ? ' (Server ausgelastet, neuer Versuch)' : ''));
-      if (n) await pause(6000 * n);
+      if (n) await pause(n === 1 ? 500 : 5000 * n); // zuerst sofort den anderen Server fragen
       try {
-        elements.push(...(await getJSON([OVERPASS[n === 2 ? 1 : 0]], { method: 'POST', body: new URLSearchParams({ data: query(c.pts) }) }, 40000)).elements);
+        elements.push(...(await getJSON([OVERPASS[n % 2]], { method: 'POST', body: new URLSearchParams({ data: query(c.pts) }) }, 40000)).elements);
         ok = true;
       } catch { /* nächster Versuch */ }
     }

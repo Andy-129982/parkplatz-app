@@ -1,0 +1,284 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>Nächster Parkplatz</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#f3f5f7,#0d1216);--card:light-dark(#fff,#182027);--fg:light-dark(#11181d,#f2f5f7);--dim:light-dark(#53616c,#a3b0ba);--line:light-dark(#d5dce1,#2b363f);--blue:#0b57a4;--warn:light-dark(#fff0c9,#4a3800)}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.4 system-ui,sans-serif;padding:max(16px,env(safe-area-inset-top)) 16px max(16px,env(safe-area-inset-bottom))}
+main{max-width:640px;margin:auto}
+h1{font-size:26px;margin:8px 0 20px}
+label.f{display:block;font-weight:600;margin:14px 0 6px}
+input[type=text]{width:100%;font:inherit;font-size:18px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:inherit}
+button{font:inherit;font-weight:600;min-height:52px;padding:0 18px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:inherit;cursor:pointer}
+button.main{background:var(--blue);border-color:var(--blue);color:#fff;width:100%;margin-top:20px;font-size:19px}
+button:disabled{opacity:.55}
+:focus-visible{outline:3px solid #4b9df0;outline-offset:2px}
+.sug{border:1px solid var(--line);border-radius:10px;margin-top:4px;overflow:hidden}
+.sug button{display:block;width:100%;text-align:left;border:0;border-radius:0;font-weight:400;padding:10px 14px}
+.dim{color:var(--dim);font-size:15px}
+.msg{background:var(--warn);border-radius:10px;padding:12px 14px;margin:12px 0}
+.bar{display:flex;gap:10px;align-items:center;justify-content:space-between;margin-bottom:10px}
+.bar div{min-width:0;overflow-wrap:anywhere}
+ol{list-style:none;margin:0;padding:0}
+li a{display:grid;grid-template-columns:52px 1fr auto;gap:14px;align-items:center;padding:14px;margin-bottom:8px;background:var(--card);border-radius:12px;color:inherit;text-decoration:none}
+.p{width:52px;height:52px;border-radius:8px;background:var(--blue);color:#fff;font:700 34px/52px system-ui;text-align:center}
+.p.s{font-size:24px}
+.n{font-weight:600;font-size:18px;hyphens:auto;overflow-wrap:break-word}.mid{min-width:0}
+.km{font-size:26px;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;text-align:right}
+li:first-child a{grid-template-columns:52px 1fr}li:first-child .km{font-size:52px;line-height:1.1;grid-row:1;grid-column:2;text-align:left}li:first-child .mid{grid-column:1/-1}li:first-child .n{font-size:22px}
+.opts{display:flex;flex-wrap:wrap;gap:4px 20px;margin:14px 0}
+.opts label{display:flex;gap:10px;align-items:center;min-height:44px}.opts input{width:22px;height:22px}
+</style>
+</head>
+<body><main>
+<section id="plan">
+  <h1>Nächster Parkplatz</h1>
+  <form id="form" autocomplete="off">
+    <label class="f" for="from">Start</label>
+    <input type="text" id="from" placeholder="Mein Standort"><div class="sug" id="from-s" hidden></div>
+    <label class="f" for="to">Ziel</label>
+    <input type="text" id="to" placeholder="z. B. Verona" required><div class="sug" id="to-s" hidden></div>
+    <button class="main" id="go">Parkplätze laden</button>
+  </form>
+  <p class="msg" id="status" role="status" hidden></p>
+  <button id="resume" hidden style="margin-top:12px;width:100%"></button>
+  <p class="dim">Start, Ziel und Routenverlauf werden an Photon, OSRM und Overpass gesendet. Die Route bleibt nur auf diesem Gerät gespeichert. Daten © OpenStreetMap-Mitwirkende.</p>
+</section>
+<section id="drive" hidden>
+  <div class="bar"><div><strong id="dest"></strong><br><span class="dim" id="info"></span></div><button id="stop">Ende</button></div>
+  <p class="msg" id="warn" role="status" hidden></p>
+  <div class="msg" id="gap" hidden><span id="gapText"></span><br><button id="fill" style="margin-top:8px">Fehlende Daten laden</button></div>
+  <ol id="list"></ol>
+  <p id="none" class="msg" hidden></p>
+  <div class="opts">
+    <label><input type="checkbox" id="services">Raststätten</label>
+    <label><input type="checkbox" id="wcOnly">Nur mit WC</label>
+    <label><input type="checkbox" id="roads">Auch Landstraßen</label>
+  </div>
+  <div class="bar"><button id="sim">Testfahrt</button><button id="reroute">Route neu berechnen</button></div>
+</section>
+</main>
+<script type="module">
+import { cumulate, project, chunks, query, select, upcoming } from './core.js';
+const $ = id => document.getElementById(id);
+const KEY = 'parkplatz-route', OPT = 'parkplatz-optionen';
+const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
+const OSRM = ['https://router.project-osrm.org/route/v1/driving/', 'https://routing.openstreetmap.de/routed-car/route/v1/driving/'];
+const picked = { from: null, to: null };
+let trip = null, state = null, watch = null, simTimer = null, lock = null, busy = false;
+
+const store = { get(k) { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } }, set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } } };
+const show = (el, text) => { el.hidden = !text; if (text) el.textContent = text; };
+
+async function getJSON(urls, opts = {}, ms = 70000) {
+  let err;
+  for (const u of urls) {
+    try {
+      const r = await fetch(u, { ...opts, signal: AbortSignal.timeout(ms) });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json();
+      if (j.remark && /error|timed out/i.test(j.remark)) throw new Error(j.remark);
+      return j;
+    } catch (e) { err = e; }
+  }
+  throw err;
+}
+
+async function geocode(q, n = 5) {
+  const j = await getJSON([`https://photon.komoot.io/api/?lang=de&limit=${n}&q=${encodeURIComponent(q)}`], {}, 15000);
+  return j.features.map(f => {
+    const p = f.properties;
+    const street = p.street && p.housenumber ? p.street + ' ' + p.housenumber : p.street;
+    return { label: [...new Set([p.name, street, p.city, p.state, p.country].filter(Boolean))].join(', '), short: p.name || street || q, at: f.geometry.coordinates };
+  });
+}
+
+for (const id of ['from', 'to']) {
+  let timer, seq = 0;
+  $(id).addEventListener('input', () => {
+    picked[id] = null; clearTimeout(timer);
+    const q = $(id).value.trim(), my = ++seq;
+    if (q.length < 3) { $(id + '-s').hidden = true; return; }
+    timer = setTimeout(async () => {
+      const hits = await geocode(q).catch(() => []);
+      if (my !== seq || busy) return;
+      $(id + '-s').replaceChildren(...hits.map(h => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.textContent = h.label;
+        b.onclick = () => { seq++; picked[id] = h; $(id).value = h.label; $(id + '-s').hidden = true; };
+        return b;
+      }));
+      $(id + '-s').hidden = !hits.length;
+    }, 350);
+  });
+}
+
+const locate = () => new Promise((ok, no) => {
+  if (!navigator.geolocation || !isSecureContext) return no(new Error('Der Standort ist nur über eine https-Adresse verfügbar. Bitte einen Startort eingeben.'));
+  navigator.geolocation.getCurrentPosition(p => ok([p.coords.longitude, p.coords.latitude]), () => no(new Error('Standort nicht verfügbar. Bitte freigeben oder einen Startort eingeben.')), { enableHighAccuracy: true, timeout: 20000 });
+});
+
+async function resolve(id) {
+  if (picked[id]) return picked[id];
+  const q = $(id).value.trim();
+  const [hit] = await geocode(q, 1).catch(() => { throw new Error('Ortssuche nicht erreichbar.'); });
+  if (!hit) throw new Error(`„${q}“ wurde nicht gefunden.`);
+  return hit;
+}
+
+const pause = ms => new Promise(r => setTimeout(r, ms));
+// Der öffentliche Overpass-Server drosselt: bei Fehlern warten und erneut versuchen.
+async function fetchSpots(pts, cum, parts, say) {
+  const elements = [], gaps = [];
+  for (const [i, c] of parts.entries()) {
+    let ok = false;
+    for (let n = 0; n < 4 && !ok; n++) {
+      say(`Parkplätze werden geladen … ${i + 1} von ${parts.length}` + (n ? ' (Server ausgelastet, neuer Versuch)' : ''));
+      if (n) await pause(6000 * n);
+      try {
+        elements.push(...(await getJSON([OVERPASS[n === 2 ? 1 : 0]], { method: 'POST', body: new URLSearchParams({ data: query(c.pts) }) }, 40000)).elements);
+        ok = true;
+      } catch { /* nächster Versuch */ }
+    }
+    if (!ok) gaps.push([c.from, c.to]);
+  }
+  return { spots: select(elements, pts, cum), gaps };
+}
+
+async function load(start, dest, say) {
+  say('Route wird berechnet …');
+  const path = `${start.join()};${dest.at.join()}?overview=full&geometries=geojson`;
+  const j = await getJSON(OSRM.map(u => u + path), {}, 30000).catch(() => { throw new Error('Keine Route gefunden oder Routendienst nicht erreichbar.'); });
+  if (!j.routes?.length) throw new Error('Keine Route gefunden.');
+  const pts = j.routes[0].geometry.coordinates.map(p => [+p[0].toFixed(5), +p[1].toFixed(5)]), cum = cumulate(pts);
+  const parts = chunks(pts, cum), { spots, gaps } = await fetchSpots(pts, cum, parts, say);
+  if (gaps.length === parts.length) throw new Error('Parkplatzdaten sind gerade nicht erreichbar. Bitte später erneut versuchen.');
+  return { dest, pts, cum, gaps, spots, avg: j.routes[0].distance / j.routes[0].duration, at: Date.now() };
+}
+
+const persist = () => store.set(KEY, { ...trip, cum: undefined });
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  busy = true; $('go').disabled = true; $('from-s').hidden = $('to-s').hidden = true;
+  const say = t => show($('status'), t);
+  try {
+    say('Orte werden gesucht …');
+    const start = $('from').value.trim() ? (await resolve('from')).at : await locate();
+    trip = await load(start, await resolve('to'), say);
+    const saved = persist();
+    say(''); begin();
+    if (!saved) state.note = 'Route konnte nicht gespeichert werden. Seite bitte geöffnet lassen.';
+    render();
+  } catch (err) { say(err.message); }
+  busy = false; $('go').disabled = false;
+};
+
+function begin() {
+  state = { along: 0, speed: 0, fix: 0, off: 0, gpsError: '', note: '' };
+  $('plan').hidden = true; $('drive').hidden = false; scrollTo(0, 0);
+  startGPS(); keepAwake(); render();
+}
+function startGPS() {
+  if (!navigator.geolocation || !isSecureContext) { state.gpsError = 'Standort nur über https verfügbar. Die Testfahrt funktioniert trotzdem.'; return; }
+  watch = navigator.geolocation.watchPosition(p => {
+    state.gpsError = '';
+    if (p.coords.accuracy > 500) return;
+    move([p.coords.longitude, p.coords.latitude], p.coords.speed || 0);
+  }, e => { state.gpsError = e.code === 1 ? 'Standortfreigabe fehlt. Bitte im Browser erlauben.' : 'Kein GPS-Signal.'; render(); }, { enableHighAccuracy: true, maximumAge: 2000, timeout: 30000 });
+}
+function stopGPS() { if (watch !== null) navigator.geolocation.clearWatch(watch); watch = null; }
+
+function move(p, speed) {
+  // Erst in der Nähe der letzten Position suchen, sonst auf der ganzen Route.
+  let r = state.fix ? project(p, trip.pts, trip.cum, state.along - 2000, state.along + 10000) : { off: Infinity };
+  if (r.off > 250) r = project(p, trip.pts, trip.cum);
+  state.speed = speed; state.fix = Date.now(); state.pos = p;
+  if (r.off > 250) state.off++; else { state.off = 0; state.along = r.along; }
+  render();
+}
+
+const km = m => m < 10000 ? (m / 1000).toFixed(1).replace('.', ',') : Math.round(m / 1000).toString();
+function options() { return Object.fromEntries(['services', 'wcOnly', 'roads'].map(k => [k, $(k).checked])); }
+
+function render() {
+  if (!trip || !state) return;
+  $('dest').textContent = 'Nach ' + trip.dest.short;
+  $('info').textContent = `noch ${km(trip.cum.at(-1) - state.along)} km${simTimer ? ' · Testfahrt' : ''}`;
+  const waiting = !simTimer && !state.fix, stale = !simTimer && state.fix && Date.now() - state.fix > 20000;
+  show($('warn'), simTimer ? '' : state.gpsError || (state.off > 2 ? 'Du bist nicht auf der geplanten Route. Die Entfernungen stimmen nicht mehr.' : waiting ? 'Warte auf GPS. Entfernungen gelten ab Start der Route.' : stale ? 'Kein aktuelles GPS-Signal. Die Entfernungen sind veraltet.' : state.note));
+  const next = upcoming(trip.spots, state.along, options());
+  const v = state.speed > 16 ? state.speed : Math.max(trip.avg, 22);
+  $('list').replaceChildren(...next.slice(0, 5).map(s => {
+    const li = document.createElement('li'), a = document.createElement('a'), d = s.along - state.along;
+    a.href = `https://www.google.com/maps/dir/?api=1&travelmode=driving&destination=${s.lat},${s.lon}`; a.target = '_blank'; a.rel = 'noopener noreferrer';
+    const el = (c, t, p) => { const x = document.createElement('div'); x.className = c; x.textContent = t; p.append(x); return x; };
+    el(s.type === 'services' ? 'p s' : 'p', s.type === 'services' ? '⛽' : 'P', a);
+    const mid = el('mid', '', a);
+    el('n', s.name || (s.type === 'services' ? 'Raststätte' : 'Parkplatz ohne Namen'), mid);
+    el('dim', [s.ref, s.wc ? 'WC' : s.wc === false ? 'kein WC' : 'WC unbekannt', `ca. ${Math.max(1, Math.round(d / v / 60))} min`].filter(Boolean).join(' · '), mid);
+    el('km', km(d) + ' km', a);
+    li.append(a); return li;
+  }));
+  const rest = upcoming(trip.spots, state.along, { ...options(), services: true })[0];
+  show($('none'), next.length ? '' : 'Bis zum Ziel ist kein weiterer passender Parkplatz erfasst.' + (rest ? ` Nächste Raststätte: ${rest.name || 'ohne Namen'} in ${km(rest.along - state.along)} km.` : ''));
+  const gaps = trip.gaps.filter(g => g[1] > state.along);
+  $('gap').hidden = !gaps.length;
+  $('gapText').textContent = 'Achtung, Parkplätze fehlen: Daten für ' + gaps.map(g => `km ${Math.round(g[0] / 1000)}–${Math.round(g[1] / 1000)}`).join(', ') + ' der Route konnten nicht geladen werden.';
+}
+
+function stopSim() { clearInterval(simTimer); simTimer = null; $('sim').textContent = 'Testfahrt'; }
+$('sim').onclick = () => {
+  if (simTimer) { stopSim(); Object.assign(state, { along: 0, fix: 0, speed: 0, off: 0 }); startGPS(); return render(); }
+  stopGPS(); state.along = 0; state.speed = 33; $('sim').textContent = 'Testfahrt beenden';
+  simTimer = setInterval(() => { // 120 km/h, 30-fach beschleunigt
+    state.along = Math.min(state.along + 500, trip.cum.at(-1)); render();
+  }, 500);
+  render();
+};
+$('stop').onclick = () => {
+  stopSim(); stopGPS(); lock?.release(); lock = null; state = null;
+  $('drive').hidden = true; $('plan').hidden = false; offerResume();
+};
+$('fill').onclick = async () => {
+  const b = $('fill'), mine = trip; b.disabled = true;
+  const parts = chunks(mine.pts, mine.cum).filter(c => mine.gaps.some(g => Math.abs(g[0] - c.from) < 1));
+  const r = await fetchSpots(mine.pts, mine.cum, parts, t => { b.textContent = t; });
+  const all = new Map([...mine.spots, ...r.spots].map(s => [s.id, s]));
+  mine.spots = [...all.values()].sort((x, y) => x.along - y.along); mine.gaps = r.gaps;
+  if (trip === mine) { persist(); render(); }
+  b.textContent = 'Fehlende Daten laden'; b.disabled = false;
+};
+$('reroute').onclick = async () => {
+  const b = $('reroute'); b.disabled = true;
+  try {
+    if (simTimer) throw new Error('Bitte zuerst die Testfahrt beenden.');
+    const start = await locate();
+    const fresh = await load(start, trip.dest, t => { b.textContent = t; });
+    if (state) { trip = fresh; persist(); Object.assign(state, { along: 0, fix: 0, off: 0, note: '' }); move(start, 0); }
+  } catch (e) { if (state) { state.note = e.message; render(); if (simTimer) show($('warn'), e.message); } }
+  b.textContent = 'Route neu berechnen'; b.disabled = false;
+};
+for (const k of ['services', 'wcOnly', 'roads']) $(k).onchange = () => { store.set(OPT, options()); render(); };
+for (const [k, v] of Object.entries(store.get(OPT) || {})) if ($(k)) $(k).checked = v;
+
+async function keepAwake() { try { lock = await navigator.wakeLock?.request('screen'); } catch { lock = null; } }
+document.addEventListener('visibilitychange', () => { if (!document.hidden && state) keepAwake(); });
+setInterval(() => { if (state && !simTimer) render(); }, 5000);
+
+function offerResume() {
+  const s = store.get(KEY);
+  $('resume').hidden = !s?.pts;
+  if (s?.pts) $('resume').textContent = `Letzte Route öffnen: ${s.dest.short}`;
+}
+$('resume').onclick = () => { const s = store.get(KEY); trip = { ...s, cum: cumulate(s.pts) }; begin(); };
+offerResume();
+if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js').catch(() => {});
+</script>
+</body></html>

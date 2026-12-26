@@ -14,7 +14,7 @@ body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.4 system-ui,sans-
 main{max-width:640px;margin:auto}
 h1{font-size:26px;margin:8px 0 20px}
 label.f{display:block;font-weight:600;margin:14px 0 6px}
-input[type=text]{width:100%;font:inherit;font-size:18px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:inherit}
+input[type=text],select{width:100%;font:inherit;font-size:18px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--card);color:inherit}
 button{font:inherit;font-weight:600;min-height:52px;padding:0 18px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:inherit;cursor:pointer}
 button.main{background:var(--blue);border-color:var(--blue);color:#fff;width:100%;margin-top:20px;font-size:19px}
 button:disabled{opacity:.55}
@@ -44,11 +44,18 @@ li:first-child a{grid-template-columns:52px 1fr}li:first-child .km{font-size:52p
     <input type="text" id="from" placeholder="Mein Standort"><div class="sug" id="from-s" hidden></div>
     <label class="f" for="to">Ziel</label>
     <input type="text" id="to" placeholder="z. B. Verona" required><div class="sug" id="to-s" hidden></div>
+    <label class="f" for="mode">Parkplatzdaten</label>
+    <select id="mode">
+      <option value="auto">Automatisch (empfohlen)</option>
+      <option value="file">Nur feste Datei</option>
+      <option value="live">Live vom Server</option>
+    </select>
+    <p class="dim" id="modeInfo" style="margin:6px 0 0"></p>
     <button class="main" id="go">Parkplätze laden</button>
   </form>
   <p class="msg" id="status" role="status" hidden></p>
   <button id="resume" hidden style="margin-top:12px;width:100%"></button>
-  <p class="dim">Start, Ziel und Routenverlauf werden an Photon, OSRM und Overpass gesendet. Die Route bleibt nur auf diesem Gerät gespeichert. Daten © OpenStreetMap-Mitwirkende.</p>
+  <p class="dim">Start und Ziel gehen an Photon (Ortssuche) und OSRM (Route). Die Route wird nur auf diesem Gerät gespeichert. Daten © OpenStreetMap-Mitwirkende.</p>
 </section>
 <section id="drive" hidden>
   <div class="bar"><div><strong id="dest"></strong><br><span class="dim" id="info"></span></div><button id="stop">Ende</button></div>
@@ -62,10 +69,11 @@ li:first-child a{grid-template-columns:52px 1fr}li:first-child .km{font-size:52p
     <label><input type="checkbox" id="roads">Auch Landstraßen</label>
   </div>
   <div class="bar"><button id="sim">Testfahrt</button><button id="reroute">Route neu berechnen</button></div>
+  <p class="dim" id="source"></p>
 </section>
 </main>
 <script type="module">
-import { cumulate, project, chunks, query, select, upcoming } from './core.js';
+import { cumulate, project, chunks, query, fromLive, fromFile, inBox, pick, upcoming } from './core.js';
 const $ = id => document.getElementById(id);
 const KEY = 'parkplatz-route', OPT = 'parkplatz-optionen';
 const OVERPASS = ['https://overpass-api.de/api/interpreter', 'https://overpass.private.coffee/api/interpreter'];
@@ -134,8 +142,8 @@ async function resolve(id) {
 
 const pause = ms => new Promise(r => setTimeout(r, ms));
 // Der öffentliche Overpass-Server drosselt: bei Fehlern warten und erneut versuchen.
-async function fetchSpots(pts, cum, parts, say) {
-  const elements = [], gaps = [];
+async function fetchLive(pts, cum, parts, say) {
+  const elements = [], failed = [];
   for (const [i, c] of parts.entries()) {
     let ok = false;
     for (let n = 0; n < 4 && !ok; n++) {
@@ -146,9 +154,37 @@ async function fetchSpots(pts, cum, parts, say) {
         ok = true;
       } catch { /* nächster Versuch */ }
     }
-    if (!ok) gaps.push([c.from, c.to]);
+    if (!ok) failed.push(c);
   }
-  return { spots: select(elements, pts, cum), gaps };
+  return { spots: pick(fromLive(elements), pts, cum), failed };
+}
+
+let file = null;
+async function loadFile() {
+  if (!file) { const j = await getJSON(['europa.json'], {}, 30000); file = { stand: j.stand, box: j.box, places: fromFile(j) }; }
+  return file;
+}
+
+// Je Streckenteil entscheiden, ob feste Datei oder Live-Server die Parkplätze liefert.
+async function fetchSpots(pts, cum, parts, say, mode) {
+  const f = mode === 'live' ? null : await loadFile().catch(() => null);
+  const covered = (c, f) => !!f && c.pts.every(p => inBox(p, f.box));
+  let byFile = parts.filter(c => covered(c, f)), byLive = mode === 'file' ? [] : parts.filter(c => !byFile.includes(c));
+  let missing = mode === 'file' ? parts.filter(c => !byFile.includes(c)) : [], live = { spots: [], failed: [] }, note = '';
+  if (byLive.length) {
+    live = await fetchLive(pts, cum, byLive, say);
+    byLive = byLive.filter(c => !live.failed.includes(c));
+    missing = live.failed;
+    if (mode === 'live' && missing.length) {
+      const g = await loadFile().catch(() => null), rescued = missing.filter(c => covered(c, g));
+      if (rescued.length) { byFile = rescued; missing = missing.filter(c => !rescued.includes(c)); note = byLive.length ? 'Server teilweise nicht erreichbar, Rest aus fester Datei.' : 'Server nicht erreichbar, feste Datei verwendet.'; }
+    }
+  }
+  const within = (list, cs) => list.filter(s => cs.some(c => s.along >= c.from && s.along <= c.to));
+  const spots = [...within(byFile.length ? pick(file.places, pts, cum) : [], byFile), ...within(live.spots, byLive)].sort((a, b) => a.along - b.along);
+  const day = file && new Date(file.stand).toLocaleDateString('de-DE'), now = new Date().toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
+  const source = [byFile.length && `Feste Datei, Stand ${day}`, byLive.length && `Live, ${now} Uhr`].filter(Boolean).join(' + ') + (note ? '. ' + note : '');
+  return { spots, gaps: missing.map(c => [c.from, c.to]), source };
 }
 
 async function load(start, dest, say) {
@@ -157,9 +193,9 @@ async function load(start, dest, say) {
   const j = await getJSON(OSRM.map(u => u + path), {}, 30000).catch(() => { throw new Error('Keine Route gefunden oder Routendienst nicht erreichbar.'); });
   if (!j.routes?.length) throw new Error('Keine Route gefunden.');
   const pts = j.routes[0].geometry.coordinates.map(p => [+p[0].toFixed(5), +p[1].toFixed(5)]), cum = cumulate(pts);
-  const parts = chunks(pts, cum), { spots, gaps } = await fetchSpots(pts, cum, parts, say);
-  if (gaps.length === parts.length) throw new Error('Parkplatzdaten sind gerade nicht erreichbar. Bitte später erneut versuchen.');
-  return { dest, pts, cum, gaps, spots, avg: j.routes[0].distance / j.routes[0].duration, at: Date.now() };
+  const parts = chunks(pts, cum), { spots, gaps, source } = await fetchSpots(pts, cum, parts, say, $('mode').value);
+  if (gaps.length === parts.length) throw new Error($('mode').value === 'file' ? 'Die feste Datei enthält für diese Route keine Daten oder ist nicht erreichbar.' : 'Parkplatzdaten sind gerade nicht erreichbar. Bitte später erneut versuchen.');
+  return { dest, pts, cum, gaps, spots, source, avg: j.routes[0].distance / j.routes[0].duration, at: Date.now() };
 }
 
 const persist = () => store.set(KEY, { ...trip, cum: undefined });
@@ -229,6 +265,8 @@ function render() {
   const rest = upcoming(trip.spots, state.along, { ...options(), services: true })[0];
   show($('none'), next.length ? '' : 'Bis zum Ziel ist kein weiterer passender Parkplatz erfasst.' + (rest ? ` Nächste Raststätte: ${rest.name || 'ohne Namen'} in ${km(rest.along - state.along)} km.` : ''));
   const gaps = trip.gaps.filter(g => g[1] > state.along);
+  $('source').textContent = trip.source ? 'Parkplatzdaten: ' + trip.source : '';
+  $('fill').hidden = $('mode').value === 'file';
   $('gap').hidden = !gaps.length;
   $('gapText').textContent = 'Achtung, Parkplätze fehlen: Daten für ' + gaps.map(g => `km ${Math.round(g[0] / 1000)}–${Math.round(g[1] / 1000)}`).join(', ') + ' der Route konnten nicht geladen werden.';
 }
@@ -249,9 +287,10 @@ $('stop').onclick = () => {
 $('fill').onclick = async () => {
   const b = $('fill'), mine = trip; b.disabled = true;
   const parts = chunks(mine.pts, mine.cum).filter(c => mine.gaps.some(g => Math.abs(g[0] - c.from) < 1));
-  const r = await fetchSpots(mine.pts, mine.cum, parts, t => { b.textContent = t; });
-  const all = new Map([...mine.spots, ...r.spots].map(s => [s.id, s]));
-  mine.spots = [...all.values()].sort((x, y) => x.along - y.along); mine.gaps = r.gaps;
+  const r = await fetchLive(mine.pts, mine.cum, parts, t => { b.textContent = t; });
+  const got = parts.filter(c => !r.failed.includes(c));
+  mine.spots = [...mine.spots, ...r.spots.filter(s => got.some(c => s.along >= c.from && s.along <= c.to))].sort((x, y) => x.along - y.along);
+  mine.gaps = r.failed.map(c => [c.from, c.to]);
   if (trip === mine) { persist(); render(); }
   b.textContent = 'Fehlende Daten laden'; b.disabled = false;
 };
@@ -267,6 +306,14 @@ $('reroute').onclick = async () => {
 };
 for (const k of ['services', 'wcOnly', 'roads']) $(k).onchange = () => { store.set(OPT, options()); render(); };
 for (const [k, v] of Object.entries(store.get(OPT) || {})) if ($(k)) $(k).checked = v;
+
+const MODE = 'parkplatz-quelle', INFO = {
+  auto: 'Nutzt die feste Datei für Europa. Der Server wird nur für Gebiete außerhalb davon gefragt.',
+  file: 'Fragt den Parkplatz-Server nie. Schnell und unabhängig von Störungen.',
+  live: 'Holt die neuesten Daten. Der Routenverlauf geht dabei an Overpass. Fällt der Server aus, springt die feste Datei ein.' };
+if (INFO[store.get(MODE)]) $('mode').value = store.get(MODE);
+$('modeInfo').textContent = INFO[$('mode').value];
+$('mode').onchange = () => { store.set(MODE, $('mode').value); $('modeInfo').textContent = INFO[$('mode').value]; };
 
 async function keepAwake() { try { lock = await navigator.wakeLock?.request('screen'); } catch { lock = null; } }
 document.addEventListener('visibilitychange', () => { if (!document.hidden && state) keepAwake(); });

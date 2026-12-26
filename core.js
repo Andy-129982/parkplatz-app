@@ -85,7 +85,8 @@ export function leftHand([lon, lat]) {
 
 const pos = e => e.center ? [e.center.lon, e.center.lat] : [e.lon, e.lat];
 
-export function select(elements, pts, cum) {
+// Antwort des Live-Servers in dieselbe Form bringen wie die feste Datei.
+export function fromLive(elements) {
   const seen = new Set();
   const uniq = elements.filter(e => {
     const k = e.type + e.id;
@@ -93,20 +94,12 @@ export function select(elements, pts, cum) {
   });
   const toilets = uniq.filter(e => e.tags?.amenity === 'toilets' && !/^(no|private)$/.test(e.tags.access || '')).map(pos);
   const motorways = uniq.filter(e => e.tags?.highway === 'motorway' && e.geometry);
-  const sided = uniq.filter(e => /^(rest_area|services)$/.test(e.tags?.highway || '') && e.tags.name)
-    .map(e => ({ e, off: project(pos(e), pts, cum).off }));
-  const found = [];
+  const out = [];
   for (const e of uniq) {
     const t = e.tags || {};
     if (t.highway !== 'rest_area' && t.highway !== 'services') continue;
     if (/^(no|private)$/.test(t.access || '') || /^(no|private)$/.test(t.motorcar || t.motor_vehicle || '')) continue;
-    const p = pos(e), pr = project(p, pts, cum);
-    if (pr.off > 400) continue;
-    const right = leftHand(p) ? -pr.side : pr.side;
-    // Direkt auf der Achse (< 15 m) ist die Seite nicht bestimmbar: lieber behalten.
-    if (right < 0 && pr.off > 15) continue;
-    // Außer die gleichnamige Fläche liegt eindeutig auf einer Seite, dann zählt nur sie.
-    if (pr.off <= 15 && t.name && sided.some(s => s.e !== e && s.e.tags.name === t.name && s.off > 15 && dist(pos(s.e), p) < 1000)) continue;
+    const p = pos(e);
     let ref = null, near = 250;
     for (const w of motorways) {
       const line = w.geometry.map(g => [g.lon, g.lat]);
@@ -116,10 +109,37 @@ export function select(elements, pts, cum) {
       }
     }
     const wc = t.toilets === 'yes' || toilets.some(q => dist(p, q) < 200) ? true : t.toilets === 'no' ? false : null;
-    found.push({
-      id: e.type + '/' + e.id, name: t['name:de'] || t.name || '', type: t.highway === 'services' ? 'services' : 'parking',
-      wc, ref: ref || '', motorway: ref !== null, along: pr.along, off: Math.round(pr.off), lon: p[0], lat: p[1],
-    });
+    out.push({ p, name: t['name:de'] || t.name || '', type: t.highway === 'services' ? 'services' : 'parking', wc, motorway: ref !== null, ref: ref || '' });
+  }
+  return out;
+}
+
+export function fromFile(file) {
+  return file.orte.map(([lon, lat, s, wc, m, ref, name]) => ({ p: [lon, lat], name, type: s ? 'services' : 'parking', wc: wc === 2 ? null : !!wc, motorway: !!m, ref }));
+}
+
+export const inBox = ([lon, lat], [w, s, e, n]) => lon >= w && lon <= e && lat >= s && lat <= n;
+
+// Aus allen Anlagen die auswählen, die an der Route auf der eigenen Seite liegen.
+export function pick(places, pts, cum) {
+  // Raster um die Route: spart bei europaweiten Daten fast alle Abstandsrechnungen.
+  const C = 0.02, cells = new Set(), key = (x, y) => Math.floor(x / C) + '/' + Math.floor(y / C);
+  for (let i = 1; i < pts.length; i++) {
+    const [a, b] = [pts[i - 1], pts[i]], n = Math.ceil(Math.max(Math.abs(b[0] - a[0]), Math.abs(b[1] - a[1])) / C) || 1;
+    for (let k = 0; k <= n; k++) {
+      const x = a[0] + (b[0] - a[0]) * k / n, y = a[1] + (b[1] - a[1]) * k / n;
+      for (const dx of [-C, 0, C]) for (const dy of [-C, 0, C]) cells.add(key(x + dx, y + dy));
+    }
+  }
+  const near = places.filter(o => cells.has(key(...o.p))).map(o => ({ ...o, ...project(o.p, pts, cum) })).filter(o => o.off <= 400);
+  const found = [];
+  for (const o of near) {
+    const right = leftHand(o.p) ? -o.side : o.side;
+    // Direkt auf der Achse (< 15 m) ist die Seite nicht bestimmbar: lieber behalten.
+    if (right < 0 && o.off > 15) continue;
+    // Außer die gleichnamige Fläche liegt eindeutig auf einer Seite, dann zählt nur sie.
+    if (o.off <= 15 && o.name && near.some(q => q !== o && q.name === o.name && q.off > 15 && dist(q.p, o.p) < 1000)) continue;
+    found.push({ name: o.name, type: o.type, wc: o.wc, ref: o.ref, motorway: o.motorway, along: o.along, lon: o.p[0], lat: o.p[1] });
   }
   found.sort((a, b) => a.along - b.along);
   // Dieselbe Anlage ist oft doppelt erfasst (Punkt und Fläche).
